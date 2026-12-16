@@ -203,18 +203,16 @@ class PaymentExternalSystemAdapterImpl(
             logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
             val sentAtNanos = System.nanoTime()
             val remainingMs = deadline - now()
-            if (remainingMs <= 0) {
+            val providerTimeoutMs = remainingMs - PROVIDER_RESPONSE_GRACE_MS
+            if (providerTimeoutMs <= 0) {
                 paymentESService.update(paymentId) {
                     it.logProcessing(false, now(), transactionId, reason = "Payment deadline exceeded.")
                 }
                 return
             }
 
-            val attemptMs = (processingEstimateMs * ESTIMATE_SAFETY_FACTOR).toLong()
-            val providerTimeoutMs = minOf(attemptMs, remainingMs - PROVIDER_RESPONSE_GRACE_MS).coerceAtLeast(1)
             val call = client.newCall(paymentRequest(paymentId, amount, transactionId, Duration.ofMillis(providerTimeoutMs)))
             call.timeout().deadlineNanoTime(sentAtNanos + TimeUnit.MILLISECONDS.toNanos(remainingMs))
-            call.timeout().timeout(providerTimeoutMs + PROVIDER_RESPONSE_GRACE_MS, TimeUnit.MILLISECONDS)
 
             call.enqueue(object : Callback {
                 override fun onResponse(call: Call, response: Response) {
