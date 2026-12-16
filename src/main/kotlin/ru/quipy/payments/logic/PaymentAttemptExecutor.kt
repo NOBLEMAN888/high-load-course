@@ -62,8 +62,11 @@ class PaymentAttemptExecutor(accounts: List<PaymentAccountProperties>, meterRegi
     @Synchronized
     private fun enqueue(retry: Boolean, task: () -> Unit) {
         if (executor.isShutdown) throw RejectedExecutionException("Payment executor is shut down")
+        val idleWorkers = executor.poolSize - executor.activeCount
+        if (queue.size >= idleWorkers) {
+            executor.prestartCoreThread()
+        }
         queue.add(Attempt(retry, sequence++, task))
-        executor.prestartCoreThread()
     }
 
     private class Attempt(
