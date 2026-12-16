@@ -1,97 +1,62 @@
 package ru.quipy.common.utils
 
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import org.slf4j.Logger
-import org.slf4j.LoggerFactory
 import java.time.Duration
-import java.util.PriorityQueue
-import java.util.concurrent.Executors
-import java.util.concurrent.PriorityBlockingQueue
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.TimeUnit
 
-class SlidingWindowRateLimiter(
-    private val rate: Long,
-    private val window: Duration,
-) : RateLimiter {
-    private val rateLimiterScope = CoroutineScope(Executors.newSingleThreadExecutor().asCoroutineDispatcher())
+class SlidingWindowRateLimiter(rate: Long, window: Duration) : RateLimiter {
+    private val capacity = Math.toIntExact(rate).also { require(it > 0) }
+    private val windowNanos = window.toNanos().also { require(it > 0) }
+    private val grantedAt = LongArray(capacity)
+    private var next = 0
+    private var recorded = 0
 
-    private val sum = AtomicLong(0)
-    private val queue = PriorityBlockingQueue<Measure>(10_000)
-
-    override fun tick(): Boolean {
-        while (true) {
-            val curSum = sum.get()
-            if (curSum >= rate) return false
-            if (sum.compareAndSet(curSum, curSum + 1)) {
-                queue.add(Measure(1, System.currentTimeMillis()))
-                return true
-            }
-        }
-    }
+    override fun tick(): Boolean = acquireOrWaitNanos() == 0L
 
     fun tickBlocking() {
-        while (!tick()) {
-            Thread.sleep(10)
+        var wait = acquireOrWaitNanos()
+        while (wait > 0) {
+            TimeUnit.NANOSECONDS.sleep(wait)
+            wait = acquireOrWaitNanos()
         }
     }
 
+    @Synchronized
     fun estimatedDelayMillis(permits: Int): Long {
         if (permits <= 0) return 0
-        val now = System.currentTimeMillis()
-        val releases = PriorityQueue<Long>()
-        val recorded = queue.toList().sortedByDescending { it.timestamp }.take(rate.toInt())
-        recorded.forEach { releases.add(maxOf(now, it.timestamp + window.toMillis())) }
-        val occupied = maxOf(recorded.size, sum.get().toInt()).coerceAtMost(rate.toInt())
-        repeat(occupied - recorded.size) { releases.add(now + window.toMillis()) }
-        repeat(rate.toInt() - occupied) { releases.add(now) }
-        var availableAt = now
-        repeat(permits) {
-            availableAt = releases.remove()
-            releases.add(availableAt + window.toMillis())
+        val rank = permits - 1
+        val slot = rank % capacity
+        val unused = capacity - recorded
+        val firstWait = if (slot < unused) 0L else {
+            val index = ((next.toLong() + slot) % capacity).toInt()
+            (windowNanos - (System.nanoTime() - grantedAt[index])).coerceAtLeast(0)
         }
-        return availableAt - now
+        val waitNanos = firstWait + (rank / capacity) * windowNanos
+        return TimeUnit.NANOSECONDS.toMillis(waitNanos + 999_999L)
     }
 
     fun tickBlocking(timeoutMillis: Long): Boolean {
         if (timeoutMillis <= 0) return false
-        val waitUntil = System.currentTimeMillis() + timeoutMillis
-        while (!tick()) {
-            val left = waitUntil - System.currentTimeMillis()
-            if (left <= 0) return false
-            Thread.sleep(minOf(10, left))
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+        while (System.nanoTime() - deadline < 0) {
+            val wait = acquireOrWaitNanos()
+            if (wait == 0L) return true
+            val remaining = deadline - System.nanoTime()
+            if (wait >= remaining) return false
+            TimeUnit.NANOSECONDS.sleep(wait)
         }
-        return true
+        return false
     }
 
-    data class Measure(
-        val value: Long,
-        val timestamp: Long
-    ) : Comparable<Measure> {
-        override fun compareTo(other: Measure): Int {
-            return timestamp.compareTo(other.timestamp)
+    @Synchronized
+    private fun acquireOrWaitNanos(): Long {
+        val now = System.nanoTime()
+        if (recorded == capacity) {
+            val wait = windowNanos - (now - grantedAt[next])
+            if (wait > 0) return wait
         }
-    }
-
-    private val releaseJob = rateLimiterScope.launch {
-        while (true) {
-            val head = queue.peek()
-            val winStart = System.currentTimeMillis() - window.toMillis()
-            if (head == null) {
-                delay(1L)
-                continue
-            }
-            if (head.timestamp > winStart) {
-                delay(head.timestamp - winStart)
-                continue
-            }
-            sum.addAndGet(-1)
-            queue.take()
-        }
-    }.invokeOnCompletion { th -> if (th != null) logger.error("Rate limiter release job completed", th) }
-    companion object {
-        private val logger: Logger = LoggerFactory.getLogger(SlidingWindowRateLimiter::class.java)
+        grantedAt[next] = now
+        next = (next + 1) % capacity
+        if (recorded < capacity) recorded++
+        return 0
     }
 }
