@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.MeterRegistry
+import org.springframework.beans.factory.annotation.Qualifier
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
@@ -37,10 +38,7 @@ class PaymentAccountsConfig {
     lateinit var allowedAccounts: List<String>
 
     @Bean
-    fun accountAdapters(
-        paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
-        meterRegistry: MeterRegistry,
-    ): List<PaymentExternalSystemAdapter> {
+    fun paymentAccountProperties(): List<PaymentAccountProperties> {
         val request = HttpRequest.newBuilder()
             .uri(URI("http://${paymentProviderHostPort}/external/accounts?serviceName=$serviceName&token=$token"))
             .GET()
@@ -56,14 +54,29 @@ class PaymentAccountsConfig {
             .filter { it.accountName in allowedAccounts }
             .map { it.copy(enabled = true) }
             .onEach(::println)
-            .map {
-                PaymentExternalSystemAdapterImpl(
-                    it,
-                    paymentService,
-                    paymentProviderHostPort,
-                    token,
-                    meterRegistry,
-                )
-            }
     }
+
+    @Bean(destroyMethod = "shutdown")
+    fun paymentAttemptExecutor(
+        @Qualifier("paymentAccountProperties") accounts: List<PaymentAccountProperties>,
+        meterRegistry: MeterRegistry,
+    ) = PaymentAttemptExecutor(accounts, meterRegistry)
+
+    @Bean
+    fun accountAdapters(
+        @Qualifier("paymentAccountProperties") accounts: List<PaymentAccountProperties>,
+        paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
+        meterRegistry: MeterRegistry,
+        paymentAttemptExecutor: PaymentAttemptExecutor,
+    ): List<PaymentExternalSystemAdapter> =
+        accounts.map {
+            PaymentExternalSystemAdapterImpl(
+                it,
+                paymentService,
+                paymentProviderHostPort,
+                token,
+                meterRegistry,
+                paymentAttemptExecutor,
+            )
+        }
 }

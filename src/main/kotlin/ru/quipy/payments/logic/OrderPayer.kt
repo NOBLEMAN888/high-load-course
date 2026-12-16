@@ -6,25 +6,20 @@ import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Service
-import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import java.util.*
-import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
 
 @Service
 class OrderPayer(
     meterRegistry: MeterRegistry,
     @Value("\${payment.service-name}") serviceName: String,
+    private val paymentAttemptExecutor: PaymentAttemptExecutor,
 ) {
 
     companion object {
         val logger: Logger = LoggerFactory.getLogger(OrderPayer::class.java)
-
-        private const val QUEUE_CAPACITY = 1_000
     }
 
     @Autowired
@@ -34,16 +29,6 @@ class OrderPayer(
     private lateinit var paymentService: PaymentService
 
     private val rejectedPaymentsCounter = meterRegistry.counter("payment.admission.rejected", "service", serviceName)
-
-    private val paymentExecutor = ThreadPoolExecutor(
-        128,
-        128,
-        0L,
-        TimeUnit.MILLISECONDS,
-        ArrayBlockingQueue(QUEUE_CAPACITY),
-        NamedThreadFactory("payment-submission-executor"),
-        ThreadPoolExecutor.AbortPolicy(),
-    )
 
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
         val createdAt = System.currentTimeMillis()
@@ -72,7 +57,7 @@ class OrderPayer(
         }
         logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
 
-        paymentExecutor.execute {
+        paymentAttemptExecutor.submit {
             paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
         }
     }

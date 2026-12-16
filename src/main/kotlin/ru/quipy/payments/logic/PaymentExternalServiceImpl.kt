@@ -21,7 +21,6 @@ import okhttp3.RequestBody
 import okhttp3.Response
 import org.slf4j.LoggerFactory
 import org.springframework.http.HttpStatus
-import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.common.utils.OngoingWindow
 import ru.quipy.common.utils.SlidingWindowRateLimiter
 import ru.quipy.core.EventSourcingService
@@ -30,8 +29,6 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.time.Duration
 import java.util.*
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
@@ -45,6 +42,7 @@ class PaymentExternalSystemAdapterImpl(
     private val paymentProviderHostPort: String,
     private val token: String,
     meterRegistry: MeterRegistry,
+    private val paymentAttemptExecutor: PaymentAttemptExecutor,
 ) : PaymentExternalSystemAdapter {
 
     companion object {
@@ -76,15 +74,6 @@ class PaymentExternalSystemAdapterImpl(
 
     private val ongoingWindow = OngoingWindow(parallelRequests)
     private val rateWaiters = ReentrantLock(true)
-    private val retryExecutor = ThreadPoolExecutor(
-        1,
-        1,
-        0L,
-        TimeUnit.MILLISECONDS,
-        ArrayBlockingQueue<Runnable>(parallelRequests),
-        NamedThreadFactory("payment-retry-$accountName"),
-        ThreadPoolExecutor.AbortPolicy(),
-    )
 
     private val effectiveParallel = maxOf(
         1,
@@ -247,7 +236,7 @@ class PaymentExternalSystemAdapterImpl(
                         if (!body.result && (response.isSuccessful || providerTimedOut) && retriesRemaining > 0 && waitBudget(deadline) > 0) {
                             releaseAttempt()
                             attemptReleased = true
-                            retryExecutor.execute {
+                            paymentAttemptExecutor.retry {
                                 performPaymentAttempt(paymentId, amount, paymentStartedAt, deadline, transactionId, retriesRemaining - 1)
                             }
                             retryScheduled = true
@@ -290,7 +279,6 @@ class PaymentExternalSystemAdapterImpl(
 
     override fun close() {
         processingEstimateJob.cancel()
-        retryExecutor.shutdown()
         client.dispatcher.cancelAll()
         client.dispatcher.executorService.shutdown()
         client.connectionPool.evictAll()
