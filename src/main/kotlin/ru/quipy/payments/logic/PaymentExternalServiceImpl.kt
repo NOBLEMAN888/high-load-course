@@ -83,6 +83,7 @@ class PaymentExternalSystemAdapterImpl(
     private val client = OkHttpClient.Builder()
         // The adapter handles 408 so each retry acquires its own rate permit.
         .retryOnConnectionFailure(false)
+        .readTimeout(Duration.ZERO)
         .dispatcher(Dispatcher().apply {
             maxRequests = parallelRequests
             maxRequestsPerHost = parallelRequests
@@ -151,11 +152,11 @@ class PaymentExternalSystemAdapterImpl(
 
     private fun waitBudget(deadline: Long) = deadline - now() - processingEstimateMs
 
-    private fun awaitRate(startBy: Long): Boolean {
-        val budget = startBy - now()
+    private fun awaitRate(deadline: Long): Boolean {
+        val budget = waitBudget(deadline)
         if (budget <= 0 || !rateWaiters.tryLock(budget, TimeUnit.MILLISECONDS)) return false
         return try {
-            rateLimiter.tickBlocking(startBy - now())
+            rateLimiter.tickBlocking(waitBudget(deadline))
         } finally {
             rateWaiters.unlock()
         }
@@ -177,14 +178,8 @@ class PaymentExternalSystemAdapterImpl(
         var granted = false
         var handedOff = false
 
-        val processingBudgetMs = if (retriesRemaining == MAX_RETRIES) {
-            requestAverageProcessingTime.toMillis() + PROVIDER_RESPONSE_GRACE_MS
-        } else {
-            processingEstimateMs
-        }
-        val startBy = deadline - processingBudgetMs
         try {
-            acquired = ongoingWindow.tryAcquire(startBy - now())
+            acquired = ongoingWindow.tryAcquire(waitBudget(deadline))
             if (!acquired) {
                 paymentESService.update(paymentId) {
                     it.logProcessing(false, now(), transactionId, reason = "Payment deadline exceeded.")
@@ -197,7 +192,7 @@ class PaymentExternalSystemAdapterImpl(
                 it.logSubmission(success = true, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
             }
 
-            if (!awaitRate(startBy)) {
+            if (!awaitRate(deadline)) {
                 paymentESService.update(paymentId) {
                     it.logProcessing(false, now(), transactionId, reason = "Payment deadline exceeded.")
                 }
