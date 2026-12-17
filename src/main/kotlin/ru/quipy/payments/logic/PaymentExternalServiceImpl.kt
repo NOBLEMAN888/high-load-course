@@ -151,11 +151,11 @@ class PaymentExternalSystemAdapterImpl(
 
     private fun waitBudget(deadline: Long) = deadline - now() - processingEstimateMs
 
-    private fun awaitRate(deadline: Long): Boolean {
-        val budget = waitBudget(deadline)
+    private fun awaitRate(startBy: Long): Boolean {
+        val budget = startBy - now()
         if (budget <= 0 || !rateWaiters.tryLock(budget, TimeUnit.MILLISECONDS)) return false
         return try {
-            rateLimiter.tickBlocking(waitBudget(deadline))
+            rateLimiter.tickBlocking(startBy - now())
         } finally {
             rateWaiters.unlock()
         }
@@ -177,8 +177,14 @@ class PaymentExternalSystemAdapterImpl(
         var granted = false
         var handedOff = false
 
+        val processingBudgetMs = if (retriesRemaining == MAX_RETRIES) {
+            requestAverageProcessingTime.toMillis() + PROVIDER_RESPONSE_GRACE_MS
+        } else {
+            processingEstimateMs
+        }
+        val startBy = deadline - processingBudgetMs
         try {
-            acquired = ongoingWindow.tryAcquire(waitBudget(deadline))
+            acquired = ongoingWindow.tryAcquire(startBy - now())
             if (!acquired) {
                 paymentESService.update(paymentId) {
                     it.logProcessing(false, now(), transactionId, reason = "Payment deadline exceeded.")
@@ -191,7 +197,7 @@ class PaymentExternalSystemAdapterImpl(
                 it.logSubmission(success = true, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
             }
 
-            if (!awaitRate(deadline)) {
+            if (!awaitRate(startBy)) {
                 paymentESService.update(paymentId) {
                     it.logProcessing(false, now(), transactionId, reason = "Payment deadline exceeded.")
                 }
